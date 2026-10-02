@@ -4,12 +4,13 @@
     Description:
         3D Tactical Radar Board System.
         Projects real-time circular radar display onto in-game boards, screens, and monitors
-        (e.g. Land_MapBoard_F, Land_MapBoard_01_Wall_Syndikat_Tanoa_F, Land_TripodScreen_01_large_F, Land_FlatTV_01_F, Land_NoticeBoard_F).
+        (e.g. Land_MapBoard_F, MapBoard_altis_F, Land_MapBoard_01_Wall_Syndikat_Tanoa_F, Land_TripodScreen_01_large_F, Land_FlatTV_01_F, Land_NoticeBoard_F).
         
         Features:
         - Changes board surface to dark tactical CRT glass.
         - Renders range rings, rotating sweep beam, and contact blips directly on the board plane via Draw3D.
         - Dynamic model-to-world projection: 100% flush on any surface (vertical boards, tilted/leaning boards, horizontal tables).
+        - Correctly accounts for easel/tripod legs and inclined/tilted whiteboard panels (pitch).
         - Distance-culled: draws only when player/camera is within 15m of the board (0% FPS impact outside).
         - Attaches action [F] Включить терминал РЛС to open full interactive screen.
 */
@@ -101,34 +102,90 @@ if (isNil "AIRDEF_radarBoardDraw3D") then {
                 private _sizeY = abs (_maxY - _minY);
                 private _sizeZ = abs (_maxZ - _minZ);
 
-                private _centerX = (_minX + _maxX) / 2;
-                private _centerY = (_minY + _maxY) / 2;
-                private _centerZ = (_minZ + _maxZ) / 2;
+                // Determine geometry and pitch based on object class and structure
+                private _isTable = false;
+                private _centerX = 0;
+                private _centerY = 0;
+                private _centerZ = 0;
+                private _dispRadius = 0.40;
+                private _pitchDeg = 0;
+
+                switch (true) do {
+                    // A. Tripod Whiteboards (tilted easel panel at top of legs, ~8.5 deg pitch)
+                    case (_b isKindOf "Land_MapBoard_F" || _b isKindOf "MapBoard_altis_F"): {
+                        _centerX = 0;
+                        _centerY = -0.015;
+                        _centerZ = 1.48;
+                        _dispRadius = 0.39;
+                        _pitchDeg = 8.5;
+                    };
+                    // B. Large Projection Screen on Tripod
+                    case (_b isKindOf "Land_TripodScreen_01_large_F" || _b isKindOf "TripodScreen_01_large_F"): {
+                        _centerX = 0;
+                        _centerY = _minY;
+                        _centerZ = 1.55;
+                        _dispRadius = 0.58;
+                        _pitchDeg = 0;
+                    };
+                    // C. Flat TV
+                    case (_b isKindOf "Land_FlatTV_01_F" || _b isKindOf "FlatTV_01_F"): {
+                        _centerX = 0;
+                        _centerY = _minY;
+                        _centerZ = (_minZ + _maxZ) / 2;
+                        _dispRadius = 0.28;
+                        _pitchDeg = 0;
+                    };
+                    // D. Horizontal Tables / Desks
+                    case (_b isKindOf "Land_CampingTable_F" || _b isKindOf "Land_TableDesk_F" || (_sizeZ < _sizeY && _sizeZ < _sizeX)): {
+                        _isTable = true;
+                        _centerX = (_minX + _maxX) / 2;
+                        _centerY = (_minY + _maxY) / 2;
+                        _centerZ = _maxZ;
+                        _dispRadius = ((_sizeX min _sizeY) * 0.44) min 0.85;
+                        _pitchDeg = 0;
+                    };
+                    // E. Wall Boards (Land_MapBoard_01_Wall_..., Land_NoticeBoard_F, etc.)
+                    default {
+                        _centerX = (_minX + _maxX) / 2;
+                        _centerY = _minY;
+                        _centerZ = (_minZ + _maxZ) / 2;
+                        _dispRadius = ((_sizeX min _sizeZ) * 0.44) min 0.85;
+                        _pitchDeg = 0;
+                    };
+                };
 
                 // Viewer position in board local coordinates
                 private _pLocal = _b worldToModel _camPos;
-
-                // Detect if object is a horizontal table/desk or a vertical board/screen
-                private _isTable = (_b isKindOf "Land_CampingTable_F" || _b isKindOf "Land_TableDesk_F" || (_sizeZ < _sizeY && _sizeZ < _sizeX));
 
                 // Culling: don't render if camera is on the back/underside of the surface
                 private _shouldDraw = true;
                 if (_isTable) then {
                     if ((_pLocal select 2) < (_centerZ - 0.2)) then { _shouldDraw = false; };
                 } else {
-                    if ((_pLocal select 1) > (_centerY + 0.08)) then { _shouldDraw = false; };
+                    if ((_pLocal select 1) > (_centerY + 0.15)) then { _shouldDraw = false; };
                 };
 
                 if (_shouldDraw) then {
-                    // Surface normal offset (8 mm in front of surface towards viewer)
-                    private _faceY = _minY - 0.008;
-                    private _faceZ = _maxZ + 0.008;
+                    private _pitchRad = _pitchDeg * (pi / 180);
+                    private _sinP = sin _pitchRad;
+                    private _cosP = cos _pitchRad;
+                    private _nOffset = 0.008; // 8 mm in front of board towards viewer
 
-                    // Radar scope display radius
-                    private _dispRadius = if (_isTable) then {
-                        ((_sizeX min _sizeY) * 0.44) min 0.85
+                    // Function to convert 2D radar plane coordinate [u, v] to 3D world coordinate
+                    // Accounts for internal pitch (incline of whiteboard panel)
+                    private _fnc_toWorld = if (_isTable) then {
+                        {
+                            params ["_u", "_v"];
+                            _b modelToWorld [_centerX + _u, _centerY + _v, _centerZ + _nOffset]
+                        }
                     } else {
-                        ((_sizeX min _sizeZ) * 0.44) min 0.85
+                        {
+                            params ["_u", "_v"];
+                            private _lx = _centerX + _u;
+                            private _ly = _centerY + (_v * _sinP) - (_nOffset * _cosP);
+                            private _lz = _centerZ + (_v * _cosP) + (_nOffset * _sinP);
+                            _b modelToWorld [_lx, _ly, _lz]
+                        }
                     };
 
                     // Colors
@@ -139,11 +196,7 @@ if (isNil "AIRDEF_radarBoardDraw3D") then {
                     private _topColor   = if (_isEmissionOff) then { [1, 0.6, 0.2, 0.95] }   else { [0.2, 1, 0.4, 0.95] };
 
                     // Scope center point in world space
-                    private _centerPoint = if (_isTable) then {
-                        _b modelToWorld [_centerX, _centerY, _faceZ]
-                    } else {
-                        _b modelToWorld [_centerX, _faceY, _centerZ]
-                    };
+                    private _centerPoint = [0, 0] call _fnc_toWorld;
 
                     // 1. Draw Range Rings (100%, 50%, 25%) with 24 segments (every 15 deg)
                     for "_a" from 0 to 345 step 15 do {
@@ -156,108 +209,54 @@ if (isNil "AIRDEF_radarBoardDraw3D") then {
                         private _c2 = cos _rad2;
 
                         // Outer 100% Ring
-                        private _p1 = if (_isTable) then {
-                            _b modelToWorld [_centerX + _s1 * _dispRadius, _centerY + _c1 * _dispRadius, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + _s1 * _dispRadius, _faceY, _centerZ + _c1 * _dispRadius]
-                        };
-                        private _p2 = if (_isTable) then {
-                            _b modelToWorld [_centerX + _s2 * _dispRadius, _centerY + _c2 * _dispRadius, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + _s2 * _dispRadius, _faceY, _centerZ + _c2 * _dispRadius]
-                        };
+                        private _p1 = [_s1 * _dispRadius, _c1 * _dispRadius] call _fnc_toWorld;
+                        private _p2 = [_s2 * _dispRadius, _c2 * _dispRadius] call _fnc_toWorld;
                         drawLine3D [_p1, _p2, _ringColor1];
 
                         // 50% Mid Ring
                         private _rHalf = _dispRadius * 0.5;
-                        private _p1H = if (_isTable) then {
-                            _b modelToWorld [_centerX + _s1 * _rHalf, _centerY + _c1 * _rHalf, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + _s1 * _rHalf, _faceY, _centerZ + _c1 * _rHalf]
-                        };
-                        private _p2H = if (_isTable) then {
-                            _b modelToWorld [_centerX + _s2 * _rHalf, _centerY + _c2 * _rHalf, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + _s2 * _rHalf, _faceY, _centerZ + _c2 * _rHalf]
-                        };
+                        private _p1H = [_s1 * _rHalf, _c1 * _rHalf] call _fnc_toWorld;
+                        private _p2H = [_s2 * _rHalf, _c2 * _rHalf] call _fnc_toWorld;
                         drawLine3D [_p1H, _p2H, _ringColor2];
 
                         // 25% Ring (subtle)
                         private _rQ = _dispRadius * 0.25;
-                        private _p1Q = if (_isTable) then {
-                            _b modelToWorld [_centerX + _s1 * _rQ, _centerY + _c1 * _rQ, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + _s1 * _rQ, _faceY, _centerZ + _c1 * _rQ]
-                        };
-                        private _p2Q = if (_isTable) then {
-                            _b modelToWorld [_centerX + _s2 * _rQ, _centerY + _c2 * _rQ, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + _s2 * _rQ, _faceY, _centerZ + _c2 * _rQ]
-                        };
+                        private _p1Q = [_s1 * _rQ, _c1 * _rQ] call _fnc_toWorld;
+                        private _p2Q = [_s2 * _rQ, _c2 * _rQ] call _fnc_toWorld;
                         drawLine3D [_p1Q, _p2Q, _ringColorSubtle];
                     };
 
                     // Crosshairs (West-East, South-North)
-                    if (_isTable) then {
-                        drawLine3D [
-                            _b modelToWorld [_centerX - _dispRadius, _centerY, _faceZ],
-                            _b modelToWorld [_centerX + _dispRadius, _centerY, _faceZ],
-                            _crossColor
-                        ];
-                        drawLine3D [
-                            _b modelToWorld [_centerX, _centerY - _dispRadius, _faceZ],
-                            _b modelToWorld [_centerX, _centerY + _dispRadius, _faceZ],
-                            _crossColor
-                        ];
-                    } else {
-                        drawLine3D [
-                            _b modelToWorld [_centerX - _dispRadius, _faceY, _centerZ],
-                            _b modelToWorld [_centerX + _dispRadius, _faceY, _centerZ],
-                            _crossColor
-                        ];
-                        drawLine3D [
-                            _b modelToWorld [_centerX, _faceY, _centerZ - _dispRadius],
-                            _b modelToWorld [_centerX, _faceY, _centerZ + _dispRadius],
-                            _crossColor
-                        ];
-                    };
+                    drawLine3D [
+                        [-_dispRadius, 0] call _fnc_toWorld,
+                        [_dispRadius, 0] call _fnc_toWorld,
+                        _crossColor
+                    ];
+                    drawLine3D [
+                        [0, -_dispRadius] call _fnc_toWorld,
+                        [0, _dispRadius] call _fnc_toWorld,
+                        _crossColor
+                    ];
 
                     // Center Station Symbol (small cross)
                     private _cs = 0.015;
-                    if (_isTable) then {
-                        drawLine3D [_b modelToWorld [_centerX - _cs, _centerY, _faceZ], _b modelToWorld [_centerX + _cs, _centerY, _faceZ], [0.3, 1, 0.45, 0.9]];
-                        drawLine3D [_b modelToWorld [_centerX, _centerY - _cs, _faceZ], _b modelToWorld [_centerX, _centerY + _cs, _faceZ], [0.3, 1, 0.45, 0.9]];
-                    } else {
-                        drawLine3D [_b modelToWorld [_centerX - _cs, _faceY, _centerZ], _b modelToWorld [_centerX + _cs, _faceY, _centerZ], [0.3, 1, 0.45, 0.9]];
-                        drawLine3D [_b modelToWorld [_centerX, _faceY, _centerZ - _cs], _b modelToWorld [_centerX, _faceY, _centerZ + _cs], [0.3, 1, 0.45, 0.9]];
-                    };
+                    drawLine3D [[-_cs, 0] call _fnc_toWorld, [_cs, 0] call _fnc_toWorld, [0.3, 1, 0.45, 0.9]];
+                    drawLine3D [[0, -_cs] call _fnc_toWorld, [0, _cs] call _fnc_toWorld, [0.3, 1, 0.45, 0.9]];
 
                     // 2. Rotating Radar Sweep Beam (active only when emission is ON)
                     if (!_isEmissionOff) then {
                         private _sweepRad = _sweepAngle * (pi / 180);
-                        private _beamEnd = if (_isTable) then {
-                            _b modelToWorld [_centerX + (sin _sweepRad) * _dispRadius, _centerY + (cos _sweepRad) * _dispRadius, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + (sin _sweepRad) * _dispRadius, _faceY, _centerZ + (cos _sweepRad) * _dispRadius]
-                        };
+                        private _beamEnd = [(sin _sweepRad) * _dispRadius, (cos _sweepRad) * _dispRadius] call _fnc_toWorld;
                         drawLine3D [_centerPoint, _beamEnd, [0.35, 1, 0.5, 0.95]];
 
                         // CRT sweep afterglow trail
                         private _trailRad = (_sweepAngle - 7) * (pi / 180);
-                        private _trailEnd = if (_isTable) then {
-                            _b modelToWorld [_centerX + (sin _trailRad) * _dispRadius, _centerY + (cos _trailRad) * _dispRadius, _faceZ]
-                        } else {
-                            _b modelToWorld [_centerX + (sin _trailRad) * _dispRadius, _faceY, _centerZ + (cos _trailRad) * _dispRadius]
-                        };
+                        private _trailEnd = [(sin _trailRad) * _dispRadius, (cos _trailRad) * _dispRadius] call _fnc_toWorld;
                         drawLine3D [_centerPoint, _trailEnd, [0.1, 0.8, 0.3, 0.35]];
                     };
 
-                    // Top Station Header Label (contained safely within the board)
-                    private _topPos = if (_isTable) then {
-                        _b modelToWorld [_centerX, (_centerY + _dispRadius + 0.03) min (_maxY - 0.02), _faceZ]
-                    } else {
-                        _b modelToWorld [_centerX, _faceY, (_centerZ + _dispRadius + 0.035) min (_maxZ - 0.025)]
-                    };
+                    // Top Station Header Label (flush with the tilted board)
+                    private _topPos = [0, _dispRadius + 0.035] call _fnc_toWorld;
                     private _topText = if (_isEmissionOff) then {
                         format ["[%1] • %2 КМ [РАДИОМОЛЧАНИЕ]", _rName, round (_rRange / 1000)]
                     } else {
@@ -276,11 +275,7 @@ if (isNil "AIRDEF_radarBoardDraw3D") then {
                     ];
 
                     // Range Ring text marker (50% range)
-                    private _rangeLabelPos = if (_isTable) then {
-                        _b modelToWorld [_centerX, _centerY + _dispRadius * 0.5 + 0.02, _faceZ]
-                    } else {
-                        _b modelToWorld [_centerX, _faceY, _centerZ + _dispRadius * 0.5 + 0.02]
-                    };
+                    private _rangeLabelPos = [0, _dispRadius * 0.5 + 0.02] call _fnc_toWorld;
                     drawIcon3D [
                         "#(argb,8,8,3)color(0,0,0,0)",
                         _ringColor2,
@@ -314,11 +309,7 @@ if (isNil "AIRDEF_radarBoardDraw3D") then {
                                     if (_dist <= _rRange) then {
                                         private _u = (_dx / _rRange) * _dispRadius;
                                         private _v = (_dy / _rRange) * _dispRadius;
-                                        private _tgt3D = if (_isTable) then {
-                                            _b modelToWorld [_centerX + _u, _centerY + _v, _faceZ]
-                                        } else {
-                                            _b modelToWorld [_centerX + _u, _faceY, _centerZ + _v]
-                                        };
+                                        private _tgt3D = [_u, _v] call _fnc_toWorld;
                                         
                                         private _isFriendly = (_side == _userSide || [_userSide, _side] call BIS_fnc_sideIsFriendly);
                                         
@@ -374,11 +365,7 @@ if (isNil "AIRDEF_radarBoardDraw3D") then {
                                     if (_aDist <= _rRange) then {
                                         private _au = (_adx / _rRange) * _dispRadius;
                                         private _av = (_ady / _rRange) * _dispRadius;
-                                        private _apt3D = if (_isTable) then {
-                                            _b modelToWorld [_centerX + _au, _centerY + _av, _faceZ]
-                                        } else {
-                                            _b modelToWorld [_centerX + _au, _faceY, _centerZ + _av]
-                                        };
+                                        private _apt3D = [_au, _av] call _fnc_toWorld;
                                         
                                         drawIcon3D [
                                             "\A3\ui_f\data\map\markers\nato\b_installation.paa",
