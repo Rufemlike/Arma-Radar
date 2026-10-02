@@ -281,7 +281,7 @@ class Cfg3DEN
                         tooltip = "На поверхности этого объекта (доски, экрана, монитора) будет в 3D отображаться живая карта радара с лучом и метками";
                         property = "AIRDEF_isRadarBoard_prop";
                         control = "Checkbox";
-                        expression = "if (_value isEqualTo true || {_value isEqualTo 1}) then { _this setVariable ['AIRDEF_isRadarBoard', true, true]; if (hasInterface) then { [_this] call AIRDEF_fnc_radarBoard; }; } else { _this setVariable ['AIRDEF_isRadarBoard', false, true]; };";
+                        expression = "if (_value isEqualTo true || {_value isEqualTo 1}) then { _this setVariable ['AIRDEF_isRadarBoard', true, true]; if (hasInterface && {!is3DEN}) then { [_this] call AIRDEF_fnc_radarBoard; }; } else { _this setVariable ['AIRDEF_isRadarBoard', false, true]; };";
                         defaultValue = "false";
                     };
                 };

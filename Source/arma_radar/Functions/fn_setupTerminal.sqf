@@ -27,7 +27,7 @@ _obj addAction [
     },
     nil,
     6,
-    true,
+    false,
     true,
     "",
     format [
