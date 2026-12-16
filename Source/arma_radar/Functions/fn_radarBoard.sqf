@@ -2,37 +2,42 @@
     Author: Arma Radar Team
     File: fn_radarBoard.sqf
     Description:
-        3D Tactical Radar Board System.
-        Projects real-time circular radar display onto in-game boards, screens, and monitors
-        (e.g. Land_MapBoard_F, MapBoard_altis_F, Land_MapBoard_01_Wall_Syndikat_Tanoa_F, Land_TripodScreen_01_large_F, Land_FlatTV_01_F, Land_NoticeBoard_F).
-        
+        3D Tactical Radar Board System (UI-on-Texture + Crosshair Raycast Interaction).
+        Projects the full interactive AIRDEF_Radar_BoardDisplay directly onto in-game
+        screens, TVs, map boards, and tables using Arma 3's native ui(...) procedural texture.
+
         Features:
-        - Changes board surface to dark tactical CRT glass.
-        - Renders range rings, rotating sweep beam, and contact blips directly on the board plane via Draw3D.
-        - Dynamic model-to-world projection: 100% flush on any surface (vertical boards, tilted/leaning boards, horizontal tables).
-        - Correctly accounts for easel/tripod legs and inclined/tilted whiteboard panels (pitch).
-        - Distance-culled: draws only when player/camera is within 15m of the board (0% FPS impact outside).
-        - Attaches action [F] Включить терминал РЛС to open full interactive screen.
+        - Real-time 1024x1024 UI-on-Texture projection (RscMapControl, CRT rings, sweep, contacts, panels).
+        - Direct 3D crosshair interaction: aim at the screen (cursor follows crosshair),
+          LMB to select targets or press buttons, RMB for orders, scroll wheel to zoom.
+        - Distance-culled & throttled displayUpdate (0% FPS impact beyond 15m).
+        - Keeps [F] Enter Radar Terminal action as fullscreen fallback.
 */
 
 params [["_board", objNull]];
 
-// Never execute 3D runtime drawing loops inside 3DEN mission editor
+// Never execute 3D runtime loops inside 3DEN mission editor
 if (is3DEN) exitWith {};
 
 // Register single board if provided
 if (!isNull _board) then {
     if (!(_board isKindOf "CAManBase")) then {
         _board setVariable ["AIRDEF_isRadarBoard", true, true];
-        
-        // Dark tactical CRT display texture on board surface (index 0 is the screen/board face on all standard props)
-        _board setObjectTexture [0, "#(argb,8,8,3)color(0.012,0.028,0.02,1)"];
-        
-        // Add terminal interaction action to board
+
         if (hasInterface) then {
+            // Assign local unique UI texture name for this board instance
+            private _uniqueName = _board getVariable ["AIRDEF_boardUniqueName", ""];
+            if (_uniqueName == "") then {
+                private _uid = (missionNamespace getVariable ["AIRDEF_boardUidCounter", 0]) + 1;
+                missionNamespace setVariable ["AIRDEF_boardUidCounter", _uid];
+                _uniqueName = format ["AIRDEF_Board_%1", _uid];
+                _board setVariable ["AIRDEF_boardUniqueName", _uniqueName];
+            };
+
+            _board setObjectTexture [0, format ["#(rgb,1024,1024,1)ui(AIRDEF_Radar_BoardDisplay,%1)", _uniqueName]];
             [_board] call AIRDEF_fnc_setupTerminal;
         };
-        
+
         private _boards = missionNamespace getVariable ["AIRDEF_radarBoards", []];
         if !(_board in _boards) then {
             _boards pushBackUnique _board;
@@ -43,348 +48,398 @@ if (!isNull _board) then {
 
 if (!hasInterface) exitWith {};
 
-// Start 3D Drawing loop if not already active
+// Helper: Interactive button map [IDC, ActionType, ActionParam]
+if (isNil "AIRDEF_boardButtons") then {
+    AIRDEF_boardButtons = [
+        [78520, "FILTER", "ALL"],
+        [78521, "FILTER", "FRIENDLY"],
+        [78522, "FILTER", "HOSTILE"],
+        [78523, "FILTER", "MISSILES"],
+        [78524, "FILTER", "DATALINK"],
+        [78540, "TOGGLE", "RINGS"],
+        [78541, "TOGGLE", "SWEEP"],
+        [78542, "TOGGLE", "VECTORS"],
+        [78543, "CENTER_RADAR", 0],
+        [78544, "TOGGLE", "EMISSION"],
+        [78550, "ACTION", "VECTOR"],
+        [78551, "ACTION", "INTERCEPT_AI"],
+        [78552, "ACTION", "CAP_AI"],
+        [78553, "ACTION", "RTB"],
+        [78554, "ACTION", "CLEAR"]
+    ];
+};
+
+// Attach mouse click & scroll wheel handlers on main game display (46) for 3D board interaction
+if (isNil "AIRDEF_boardInputInit") then {
+    AIRDEF_boardInputInit = true;
+    [] spawn {
+        waitUntil { !isNull (findDisplay 46) };
+        private _mainDisp = findDisplay 46;
+
+        _mainDisp displayAddEventHandler ["MouseButtonDown", {
+            params ["_disp46", "_button", "_xPos", "_yPos", "_shift", "_ctrl", "_alt"];
+            if (dialog || { !isNull (findDisplay 78500) }) exitWith { false };
+
+            private _aimed = missionNamespace getVariable ["AIRDEF_aimedBoard", []];
+            if (count _aimed != 4) exitWith { false };
+
+            _aimed params ["_board", "_disp", "_uiX", "_uiY"];
+            if (isNull _board || { isNull _disp }) exitWith { false };
+
+            disableSerialization;
+            private _map = _disp displayCtrl 78501;
+
+            if (_button == 0) then {
+                // 1. Check if crosshair is over any UI button
+                private _hitBtn = false;
+                {
+                    _x params ["_idc", "_actType", "_actParam"];
+                    private _ctrl = _disp displayCtrl _idc;
+                    if (!isNull _ctrl) then {
+                        (ctrlPosition _ctrl) params ["_bx", "_by", "_bw", "_bh"];
+                        if (_uiX >= _bx && { _uiX <= (_bx + _bw) } && { _uiY >= _by } && { _uiY <= (_by + _bh) }) exitWith {
+                            _hitBtn = true;
+                            playSoundUI ["\A3\ui_f\data\sound\RscButton\soundClick.wss", 0.5, 1];
+                            [_actType, _actParam, _disp] call AIRDEF_fnc_uiInteractions;
+                            displayUpdate _disp;
+                        };
+                    };
+                    if (_hitBtn) exitWith {};
+                } forEach AIRDEF_boardButtons;
+
+                if (_hitBtn) exitWith { false };
+
+                // 2. Check if crosshair is over the radar map
+                if (!isNull _map) then {
+                    (ctrlPosition _map) params ["_mx", "_my", "_mw", "_mh"];
+                    if (_uiX >= _mx && { _uiX <= (_mx + _mw) } && { _uiY >= _my } && { _uiY <= (_my + _mh) }) then {
+                        private _worldPos = _map ctrlMapScreenToWorld [_uiX, _uiY];
+                        ["MAP_CLICK_SELECT", [_worldPos, _uiX, _uiY], _disp] call AIRDEF_fnc_uiInteractions;
+                        displayUpdate _disp;
+                    };
+                };
+            };
+
+            if (_button == 1 && { !isNull _map }) then {
+                (ctrlPosition _map) params ["_mx", "_my", "_mw", "_mh"];
+                if (_uiX >= _mx && { _uiX <= (_mx + _mw) } && { _uiY >= _my } && { _uiY <= (_my + _mh) }) then {
+                    private _worldPos = _map ctrlMapScreenToWorld [_uiX, _uiY];
+                    ["MAP_CLICK_COMMAND", [_worldPos, _uiX, _uiY], _disp] call AIRDEF_fnc_uiInteractions;
+                    displayUpdate _disp;
+                };
+            };
+
+            false
+        }];
+
+        _mainDisp displayAddEventHandler ["MouseZChanged", {
+            params ["_disp46", "_scroll"];
+            if (dialog || { !isNull (findDisplay 78500) }) exitWith { false };
+
+            private _aimed = missionNamespace getVariable ["AIRDEF_aimedBoard", []];
+            if (count _aimed != 4) exitWith { false };
+
+            _aimed params ["_board", "_disp", "_uiX", "_uiY"];
+            if (isNull _board || { isNull _disp }) exitWith { false };
+
+            disableSerialization;
+            private _map = _disp displayCtrl 78501;
+            if (isNull _map) exitWith { false };
+
+            (ctrlPosition _map) params ["_mx", "_my", "_mw", "_mh"];
+            if (_uiX >= _mx && { _uiX <= (_mx + _mw) } && { _uiY >= _my } && { _uiY <= (_my + _mh) }) then {
+                private _curScale = ctrlMapScale _map;
+                private _factor = if (_scroll > 0) then { 0.80 } else { 1.25 };
+                private _newScale = ((_curScale * _factor) max 0.01) min 1.0;
+                private _focusPos = _map ctrlMapScreenToWorld [_uiX, _uiY];
+                _map ctrlMapAnimAdd [0.06, _newScale, _focusPos];
+                ctrlMapAnimCommit _map;
+                displayUpdate _disp;
+            };
+
+            false
+        }];
+    };
+};
+
+// Start 3D Board Update & Crosshair Raycast Loop if not already active
 if (isNil "AIRDEF_radarBoardDraw3D") then {
+    AIRDEF_radarBoardLastScan = 0;
     AIRDEF_radarBoardDraw3D = addMissionEventHandler ["Draw3D", {
         if (is3DEN) exitWith {};
-        
+        disableSerialization;
+
         private _boards = missionNamespace getVariable ["AIRDEF_radarBoards", []];
-        if (count _boards == 0) exitWith {};
-        
+        if (count _boards == 0) exitWith {
+            missionNamespace setVariable ["AIRDEF_aimedBoard", []];
+        };
+
         private _camObj = if (!isNull curatorCamera) then { curatorCamera } else { if (!isNull player) then { player } else { cameraOn } };
         if (isNull _camObj) exitWith {};
-        private _camPos = getPosASL _camObj;
-        
-        private _userSide = playerSide;
-        if (_userSide in [sideLogic, civilian, sideUnknown]) then {
-            if (!isNull player && { (side (group player)) in [west, east, independent] }) then {
-                _userSide = side (group player);
-            } else {
-                _userSide = west;
-            };
-        };
-        
-        // Find reference radar station (selected or primary)
-        private _activeRadars = missionNamespace getVariable ["AIRDEF_activeRadars", []];
-        private _refRadar = if (!isNil "AIRDEF_selectedRadar" && { !isNull AIRDEF_selectedRadar }) then {
-            private _found = [];
-            { if ((_x select 0) isEqualTo AIRDEF_selectedRadar) exitWith { _found = _x; }; } forEach _activeRadars;
-            _found
-        } else {
-            if (count _activeRadars > 0) then { _activeRadars select 0 } else { [] };
-        };
-        
-        if (count _refRadar == 0) exitWith {};
-        _refRadar params [
-            ["_rObj", objNull],
-            ["_rPos", [0, 0, 0]],
-            ["_rRange", 10000],
-            ["_rName", "РЛС"],
-            ["_phaseOffset", 0]
-        ];
-        if (_rRange <= 0) then { _rRange = 10000; };
-        
-        private _sweepSpeed = missionNamespace getVariable ["AIRDEF_sweepSpeed", 60];
-        private _sweepAngle = ((time * _sweepSpeed) + _phaseOffset) % 360;
-        
-        private _isEmissionOff = if (!isNull _rObj) then { _rObj getVariable ["AIRDEF_radarEmissionOff", false] } else { false };
+        private _camPosASL = getPosASL _camObj;
+
+        private _anyNear = false;
+        private _aimedResult = [];
+        private _bestAimDist = 4.6;
+
+        // Camera ray in world AGL for crosshair-to-screen intersection
+        private _rayOriginAGL = positionCameraToWorld [0, 0, 0];
+        private _rayTargetAGL = positionCameraToWorld [0, 0, 1];
+        private _canAim = (!dialog && { isNull (findDisplay 78500) } && { isNull curatorCamera });
 
         {
             private _b = _x;
-            if (!isNull _b && { alive _b } && { _b getVariable ["AIRDEF_isRadarBoard", false] } && { (_camPos distance (getPosASL _b)) <= 15 }) then {
-                // Calculate 3D board plane geometry dynamically from bounding box in model coordinates
-                private _bb = boundingBoxReal _b;
-                _bb params ["_bMin", "_bMax"];
-                _bMin params ["_minX", "_minY", "_minZ"];
-                _bMax params ["_maxX", "_maxY", "_maxZ"];
+            if (!isNull _b && { alive _b } && { _b getVariable ["AIRDEF_isRadarBoard", false] }) then {
+                private _dist = _camPosASL distance (getPosASL _b);
+                if (_dist <= 15) then {
+                    _anyNear = true;
 
-                private _sizeX = abs (_maxX - _minX);
-                private _sizeY = abs (_maxY - _minY);
-                private _sizeZ = abs (_maxZ - _minZ);
-
-                // Determine geometry and pitch based on object class and structure
-                private _isTable = false;
-                private _centerX = 0;
-                private _centerY = 0;
-                private _centerZ = 0;
-                private _dispRadius = 0.40;
-                private _pitchDeg = 0;
-
-                switch (true) do {
-                    // A. Tripod Whiteboards (tilted easel panel at top of legs, ~8.5 deg pitch)
-                    case (_b isKindOf "Land_MapBoard_F" || _b isKindOf "MapBoard_altis_F"): {
-                        _centerX = 0;
-                        _centerY = -0.015;
-                        _centerZ = 1.48;
-                        _dispRadius = 0.39;
-                        _pitchDeg = 8.5;
-                    };
-                    // B. Large Projection Screen on Tripod
-                    case (_b isKindOf "Land_TripodScreen_01_large_F" || _b isKindOf "TripodScreen_01_large_F"): {
-                        _centerX = 0;
-                        _centerY = _minY;
-                        _centerZ = 1.55;
-                        _dispRadius = 0.58;
-                        _pitchDeg = 0;
-                    };
-                    // C. Flat TV
-                    case (_b isKindOf "Land_FlatTV_01_F" || _b isKindOf "FlatTV_01_F"): {
-                        _centerX = 0;
-                        _centerY = _minY;
-                        _centerZ = (_minZ + _maxZ) / 2;
-                        _dispRadius = 0.28;
-                        _pitchDeg = 0;
-                    };
-                    // D. Horizontal Tables / Desks
-                    case (_b isKindOf "Land_CampingTable_F" || _b isKindOf "Land_TableDesk_F" || (_sizeZ < _sizeY && _sizeZ < _sizeX)): {
-                        _isTable = true;
-                        _centerX = (_minX + _maxX) / 2;
-                        _centerY = (_minY + _maxY) / 2;
-                        _centerZ = _maxZ;
-                        _dispRadius = ((_sizeX min _sizeY) * 0.44) min 0.85;
-                        _pitchDeg = 0;
-                    };
-                    // E. Wall Boards (Land_MapBoard_01_Wall_..., Land_NoticeBoard_F, etc.)
-                    default {
-                        _centerX = (_minX + _maxX) / 2;
-                        _centerY = _minY;
-                        _centerZ = (_minZ + _maxZ) / 2;
-                        _dispRadius = ((_sizeX min _sizeZ) * 0.44) min 0.85;
-                        _pitchDeg = 0;
-                    };
-                };
-
-                // Viewer position in board local coordinates
-                private _pLocal = _b worldToModel _camPos;
-
-                // Culling: don't render if camera is on the back/underside of the surface
-                private _shouldDraw = true;
-                if (_isTable) then {
-                    if ((_pLocal select 2) < (_centerZ - 0.2)) then { _shouldDraw = false; };
-                } else {
-                    if ((_pLocal select 1) > (_centerY + 0.15)) then { _shouldDraw = false; };
-                };
-
-                if (_shouldDraw) then {
-                    private _pitchRad = _pitchDeg * (pi / 180);
-                    private _sinP = sin _pitchRad;
-                    private _cosP = cos _pitchRad;
-                    private _nOffset = 0.008; // 8 mm in front of board towards viewer
-
-                    // Function to convert 2D radar plane coordinate [u, v] to 3D world coordinate
-                    // Accounts for internal pitch (incline of whiteboard panel)
-                    private _fnc_toWorld = if (_isTable) then {
-                        {
-                            params ["_u", "_v"];
-                            _b modelToWorld [_centerX + _u, _centerY + _v, _centerZ + _nOffset]
-                        }
-                    } else {
-                        {
-                            params ["_u", "_v"];
-                            private _lx = _centerX + _u;
-                            private _ly = _centerY + (_v * _sinP) - (_nOffset * _cosP);
-                            private _lz = _centerZ + (_v * _cosP) + (_nOffset * _sinP);
-                            _b modelToWorld [_lx, _ly, _lz]
-                        }
+                    // Ensure texture is applied locally (e.g. if board was registered on server or another client)
+                    private _uniqueName = _b getVariable ["AIRDEF_boardUniqueName", ""];
+                    if (_uniqueName == "") then {
+                        private _uid = (missionNamespace getVariable ["AIRDEF_boardUidCounter", 0]) + 1;
+                        missionNamespace setVariable ["AIRDEF_boardUidCounter", _uid];
+                        _uniqueName = format ["AIRDEF_Board_%1", _uid];
+                        _b setVariable ["AIRDEF_boardUniqueName", _uniqueName];
+                        _b setObjectTexture [0, format ["#(rgb,1024,1024,1)ui(AIRDEF_Radar_BoardDisplay,%1)", _uniqueName]];
+                        [_b] call AIRDEF_fnc_setupTerminal;
                     };
 
-                    // Colors
-                    private _ringColor1 = if (_isEmissionOff) then { [1, 0.55, 0.15, 0.80] } else { [0.05, 0.95, 0.35, 0.85] };
-                    private _ringColor2 = if (_isEmissionOff) then { [0.8, 0.45, 0.12, 0.50] } else { [0.05, 0.75, 0.28, 0.55] };
-                    private _ringColorSubtle = if (_isEmissionOff) then { [0.7, 0.38, 0.10, 0.30] } else { [0.05, 0.60, 0.22, 0.35] };
-                    private _crossColor = if (_isEmissionOff) then { [0.8, 0.45, 0.12, 0.35] } else { [0.05, 0.65, 0.25, 0.40] };
-                    private _topColor   = if (_isEmissionOff) then { [1, 0.6, 0.2, 0.95] }   else { [0.2, 1, 0.4, 0.95] };
+                    // Find the live UI-on-Texture Display handle
+                    private _disp = displayNull;
+                    {
+                        if ((displayUniqueName _x) isEqualTo _uniqueName) exitWith { _disp = _x; };
+                    } forEach allDisplays;
 
-                    // Scope center point in world space
-                    private _centerPoint = [0, 0] call _fnc_toWorld;
+                    if (!isNull _disp) then {
+                        // One-time initialization of the board's RscMapControl
+                        if !(_disp getVariable ["AIRDEF_boardInited", false]) then {
+                            _disp setVariable ["AIRDEF_boardInited", true];
+                            private _map = _disp displayCtrl 78501;
+                            if (!isNull _map) then {
+                                _map ctrlAddEventHandler ["Draw", { _this call AIRDEF_fnc_radarDraw; }];
 
-                    // 1. Draw Range Rings (100%, 50%, 25%) with 24 segments (every 15 deg)
-                    for "_a" from 0 to 345 step 15 do {
-                        private _rad1 = _a * (pi / 180);
-                        private _rad2 = (_a + 15) * (pi / 180);
+                                private _radars = missionNamespace getVariable ["AIRDEF_activeRadars", []];
+                                private _centerPos = getPosASL _b;
+                                private _radarRange = 25000;
+                                if (count _radars > 0) then {
+                                    (_radars select 0) params ["_rObj", "_rPos", "_rRng"];
+                                    _centerPos = _rPos;
+                                    _radarRange = _rRng max 5000;
+                                };
+                                private _wSize = if (isNil "worldSize" || { worldSize <= 0 }) then { 30000 } else { worldSize };
+                                private _optScale = ((_radarRange * 2.3) / _wSize) max 0.12 min 0.95;
+                                _map ctrlMapAnimAdd [0, _optScale, _centerPos];
+                                ctrlMapAnimCommit _map;
+                            };
 
-                        private _s1 = sin _rad1;
-                        private _c1 = cos _rad1;
-                        private _s2 = sin _rad2;
-                        private _c2 = cos _rad2;
+                            private _curCtrl = _disp displayCtrl 78590;
+                            if (!isNull _curCtrl) then { _curCtrl ctrlSetPosition [-1, -1, 0.030, 0.036]; _curCtrl ctrlCommit 0; };
+                            private _hovCtrl = _disp displayCtrl 78591;
+                            if (!isNull _hovCtrl) then { _hovCtrl ctrlSetPosition [-1, -1, 0, 0]; _hovCtrl ctrlCommit 0; };
+                        };
 
-                        // Outer 100% Ring
-                        private _p1 = [_s1 * _dispRadius, _c1 * _dispRadius] call _fnc_toWorld;
-                        private _p2 = [_s2 * _dispRadius, _c2 * _dispRadius] call _fnc_toWorld;
-                        drawLine3D [_p1, _p2, _ringColor1];
+                        // Crosshair ray-plane intersection when player is within 4.5m
+                        private _isAimingThisBoard = false;
+                        if (_canAim && { _dist <= 4.5 }) then {
+                            private _bb = boundingBoxReal _b;
+                            _bb params ["_bMin", "_bMax"];
+                            _bMin params ["_minX", "_minY", "_minZ"];
+                            _bMax params ["_maxX", "_maxY", "_maxZ"];
 
-                        // 50% Mid Ring
-                        private _rHalf = _dispRadius * 0.5;
-                        private _p1H = [_s1 * _rHalf, _c1 * _rHalf] call _fnc_toWorld;
-                        private _p2H = [_s2 * _rHalf, _c2 * _rHalf] call _fnc_toWorld;
-                        drawLine3D [_p1H, _p2H, _ringColor2];
+                            private _sizeX = abs (_maxX - _minX);
+                            private _sizeY = abs (_maxY - _minY);
+                            private _sizeZ = abs (_maxZ - _minZ);
 
-                        // 25% Ring (subtle)
-                        private _rQ = _dispRadius * 0.25;
-                        private _p1Q = [_s1 * _rQ, _c1 * _rQ] call _fnc_toWorld;
-                        private _p2Q = [_s2 * _rQ, _c2 * _rQ] call _fnc_toWorld;
-                        drawLine3D [_p1Q, _p2Q, _ringColorSubtle];
-                    };
+                            private _isTable = false;
+                            private _centerX = 0;
+                            private _centerY = 0;
+                            private _centerZ = 0;
+                            private _halfW = 0.50;
+                            private _halfH = 0.38;
+                            private _pitchDeg = 0;
 
-                    // Crosshairs (West-East, South-North)
-                    drawLine3D [
-                        [-_dispRadius, 0] call _fnc_toWorld,
-                        [_dispRadius, 0] call _fnc_toWorld,
-                        _crossColor
-                    ];
-                    drawLine3D [
-                        [0, -_dispRadius] call _fnc_toWorld,
-                        [0, _dispRadius] call _fnc_toWorld,
-                        _crossColor
-                    ];
+                            switch (true) do {
+                                case (_b isKindOf "Land_MapBoard_F" || _b isKindOf "MapBoard_altis_F"): {
+                                    _centerX = 0;
+                                    _centerY = -0.015;
+                                    _centerZ = 1.48;
+                                    _halfW = 0.52;
+                                    _halfH = 0.39;
+                                    _pitchDeg = 8.5;
+                                };
+                                case (_b isKindOf "Land_TripodScreen_01_large_F" || _b isKindOf "TripodScreen_01_large_F"): {
+                                    _centerX = 0;
+                                    _centerY = _minY + 0.02;
+                                    _centerZ = 1.55;
+                                    _halfW = 1.06;
+                                    _halfH = 0.59;
+                                    _pitchDeg = 0;
+                                };
+                                case (_b isKindOf "Land_FlatTV_01_F" || _b isKindOf "FlatTV_01_F"): {
+                                    _centerX = 0;
+                                    _centerY = _minY;
+                                    _centerZ = (_minZ + _maxZ) / 2;
+                                    _halfW = 0.45;
+                                    _halfH = 0.25;
+                                    _pitchDeg = 0;
+                                };
+                                case (_b isKindOf "Land_CampingTable_F" || _b isKindOf "Land_TableDesk_F" || (_sizeZ < _sizeY && _sizeZ < _sizeX)): {
+                                    _isTable = true;
+                                    _centerX = (_minX + _maxX) / 2;
+                                    _centerY = (_minY + _maxY) / 2;
+                                    _centerZ = _maxZ;
+                                    _halfW = (_sizeX * 0.46) min 1.1;
+                                    _halfH = (_sizeY * 0.46) min 0.9;
+                                    _pitchDeg = 0;
+                                };
+                                default {
+                                    _centerX = (_minX + _maxX) / 2;
+                                    _centerY = _minY;
+                                    _centerZ = (_minZ + _maxZ) / 2;
+                                    _halfW = (_sizeX * 0.46) min 1.1;
+                                    _halfH = (_sizeZ * 0.46) min 0.9;
+                                    _pitchDeg = 0;
+                                };
+                            };
 
-                    // Center Station Symbol (small cross)
-                    private _cs = 0.015;
-                    drawLine3D [[-_cs, 0] call _fnc_toWorld, [_cs, 0] call _fnc_toWorld, [0.3, 1, 0.45, 0.9]];
-                    drawLine3D [[0, -_cs] call _fnc_toWorld, [0, _cs] call _fnc_toWorld, [0.3, 1, 0.45, 0.9]];
+                            private _oLocal = _b worldToModel _rayOriginAGL;
+                            private _p1Local = _b worldToModel _rayTargetAGL;
+                            private _dLocal = _p1Local vectorDiff _oLocal;
 
-                    // 2. Rotating Radar Sweep Beam (active only when emission is ON)
-                    if (!_isEmissionOff) then {
-                        private _sweepRad = _sweepAngle * (pi / 180);
-                        private _beamEnd = [(sin _sweepRad) * _dispRadius, (cos _sweepRad) * _dispRadius] call _fnc_toWorld;
-                        drawLine3D [_centerPoint, _beamEnd, [0.35, 1, 0.5, 0.95]];
+                            private _planeCenter = [_centerX, _centerY, _centerZ];
+                            private _planeNormal = if (_isTable) then {
+                                [0, 0, 1]
+                            } else {
+                                [0, -(cos _pitchDeg), sin _pitchDeg]
+                            };
 
-                        // CRT sweep afterglow trail
-                        private _trailRad = (_sweepAngle - 7) * (pi / 180);
-                        private _trailEnd = [(sin _trailRad) * _dispRadius, (cos _trailRad) * _dispRadius] call _fnc_toWorld;
-                        drawLine3D [_centerPoint, _trailEnd, [0.1, 0.8, 0.3, 0.35]];
-                    };
+                            private _denom = _dLocal vectorDotProduct _planeNormal;
+                            if (abs _denom > 0.0001) then {
+                                private _t = ((_planeCenter vectorDiff _oLocal) vectorDotProduct _planeNormal) / _denom;
+                                if (_t > 0.1 && { _t < _bestAimDist }) then {
+                                    private _hit = _oLocal vectorAdd (_dLocal vectorMultiply _t);
+                                    private _uLocal = (_hit select 0) - _centerX;
+                                    private _vLocal = if (_isTable) then {
+                                        (_hit select 1) - _centerY
+                                    } else {
+                                        ((_hit select 2) - _centerZ) * (cos _pitchDeg) + ((_hit select 1) - _centerY) * (sin _pitchDeg)
+                                    };
 
-                    // Top Station Header Label (flush with the tilted board)
-                    private _topPos = [0, _dispRadius + 0.035] call _fnc_toWorld;
-                    private _topText = if (_isEmissionOff) then {
-                        format ["[%1] • %2 КМ [РАДИОМОЛЧАНИЕ]", _rName, round (_rRange / 1000)]
-                    } else {
-                        format ["[%1] • %2 КМ", _rName, round (_rRange / 1000)]
-                    };
-                    drawIcon3D [
-                        "#(argb,8,8,3)color(0,0,0,0)",
-                        _topColor,
-                        _topPos,
-                        0, 0, 0,
-                        _topText,
-                        0,
-                        0.022,
-                        "RobotoCondensedBold",
-                        "center"
-                    ];
+                                    private _uiX = 0.5 + (_uLocal / (2 * _halfW));
+                                    private _uiY = 0.5 - (_vLocal / (2 * _halfH));
 
-                    // Range Ring text marker (50% range)
-                    private _rangeLabelPos = [0, _dispRadius * 0.5 + 0.02] call _fnc_toWorld;
-                    drawIcon3D [
-                        "#(argb,8,8,3)color(0,0,0,0)",
-                        _ringColor2,
-                        _rangeLabelPos,
-                        0, 0, 0,
-                        format ["%1км", round ((_rRange * 0.5) / 1000)],
-                        0,
-                        0.016,
-                        "RobotoCondensed",
-                        "center"
-                    ];
+                                    if (_uiX >= 0 && { _uiX <= 1 } && { _uiY >= 0 } && { _uiY <= 1 }) then {
+                                        _bestAimDist = _t;
+                                        _aimedResult = [_b, _disp, _uiX, _uiY];
+                                        _isAimingThisBoard = true;
 
-                    // 3. Contacts & Aircraft
-                    private _tracks = missionNamespace getVariable ["AIRDEF_trackCache", []];
-                    if (_tracks isEqualType [] && { count _tracks > 0 }) then {
-                        {
-                            if (_x isEqualType [] && { count _x >= 9 }) then {
-                                _x params ["_id", "_obj", "_tPos", "_timeSeen", "_speedKmh", "_altM", "_dir", "_name", "_side", ["_isMissile", false], ["_isDataLink", false]];
-                                
-                                private _plotData = if (!isNull _obj) then { _obj getVariable ["AIRDEF_plotData", []] } else { [] };
-                                private _drawWorldPos = if (count _plotData > 0) then { _plotData select 0 } else { _tPos };
-                                private _drawnSpeed = if (count _plotData > 0) then { _plotData select 2 } else { _speedKmh };
-                                private _drawnAlt = if (count _plotData > 0) then { _plotData select 3 } else { _altM };
-                                private _drawnDir = if (count _plotData > 0) then { _plotData select 1 } else { _dir };
-                                
-                                if (_drawWorldPos isEqualType [] && { count _drawWorldPos >= 2 }) then {
-                                    private _dx = (_drawWorldPos select 0) - (_rPos select 0);
-                                    private _dy = (_drawWorldPos select 1) - (_rPos select 1);
-                                    private _dist = sqrt (_dx * _dx + _dy * _dy);
-                                    
-                                    if (_dist <= _rRange) then {
-                                        private _u = (_dx / _rRange) * _dispRadius;
-                                        private _v = (_dy / _rRange) * _dispRadius;
-                                        private _tgt3D = [_u, _v] call _fnc_toWorld;
-                                        
-                                        private _isFriendly = (_side == _userSide || [_userSide, _side] call BIS_fnc_sideIsFriendly);
-                                        
-                                        private _icon = if (_isMissile) then {
-                                            "\A3\ui_f\data\map\markers\nato\o_art.paa"
-                                        } else {
-                                            if (_isFriendly) then {
-                                                if (!isNull _obj && { _obj isKindOf "Helicopter" }) then { "\A3\ui_f\data\map\markers\nato\b_air.paa" } else { "\A3\ui_f\data\map\markers\nato\b_plane.paa" }
-                                            } else {
-                                                "\A3\ui_f\data\map\markers\nato\o_plane.paa"
-                                            }
+                                        private _curCtrl = _disp displayCtrl 78590;
+                                        if (!isNull _curCtrl) then {
+                                            _curCtrl ctrlSetPosition [_uiX - 0.015, _uiY - 0.018, 0.030, 0.036];
+                                            _curCtrl ctrlCommit 0;
                                         };
-                                        
-                                        private _color = if (_isMissile) then {
-                                            [1, 0.2, 0.1, 0.95]
-                                        } else {
-                                            if (_isFriendly) then { [0.2, 1, 0.45, 0.95] } else { [1, 0.3, 0.2, 0.95] }
+
+                                        // Highlight hovered button if any
+                                        private _hovCtrl = _disp displayCtrl 78591;
+                                        if (!isNull _hovCtrl) then {
+                                            private _hovered = false;
+                                            {
+                                                private _btn = _disp displayCtrl (_x select 0);
+                                                if (!isNull _btn) then {
+                                                    (ctrlPosition _btn) params ["_bx", "_by", "_bw", "_bh"];
+                                                    if (_uiX >= _bx && { _uiX <= (_bx + _bw) } && { _uiY >= _by } && { _uiY <= (_by + _bh) }) exitWith {
+                                                        _hovered = true;
+                                                        _hovCtrl ctrlSetPosition [_bx, _by, _bw, _bh];
+                                                        _hovCtrl ctrlCommit 0;
+                                                    };
+                                                };
+                                                if (_hovered) exitWith {};
+                                            } forEach AIRDEF_boardButtons;
+                                            if (!_hovered) then {
+                                                _hovCtrl ctrlSetPosition [-1, -1, 0, 0];
+                                                _hovCtrl ctrlCommit 0;
+                                            };
                                         };
-                                        
-                                        private _txt = if (_isMissile) then {
-                                            format ["!КР! %1", _drawnSpeed]
-                                        } else {
-                                            format ["%1 [%2]", _name, _drawnAlt]
-                                        };
-                                        
-                                        drawIcon3D [
-                                            _icon,
-                                            _color,
-                                            _tgt3D,
-                                            0.55, 0.55, _drawnDir,
-                                            _txt,
-                                            0,
-                                            0.018,
-                                            "RobotoCondensed",
-                                            "right"
-                                        ];
                                     };
                                 };
                             };
-                        } forEach _tracks;
-                    };
+                        };
 
-                    // 4. Airports in Range
-                    private _airports = missionNamespace getVariable ["AIRDEF_discoveredAirports", []];
-                    if (_airports isEqualType [] && { count _airports > 0 }) then {
-                        {
-                            if (_x isEqualType [] && { count _x >= 3 }) then {
-                                _x params ["_aptObj", "_aptPos", "_aptName", ["_aptType", "AIRPORT"]];
-                                if (_aptPos isEqualType [] && { count _aptPos >= 2 }) then {
-                                    private _adx = (_aptPos select 0) - (_rPos select 0);
-                                    private _ady = (_aptPos select 1) - (_rPos select 1);
-                                    private _aDist = sqrt (_adx * _adx + _ady * _ady);
-                                    if (_aDist <= _rRange) then {
-                                        private _au = (_adx / _rRange) * _dispRadius;
-                                        private _av = (_ady / _rRange) * _dispRadius;
-                                        private _apt3D = [_au, _av] call _fnc_toWorld;
-                                        
-                                        drawIcon3D [
-                                            "\A3\ui_f\data\map\markers\nato\b_installation.paa",
-                                            [0.35, 0.85, 1, 0.70],
-                                            _apt3D,
-                                            0.45, 0.45, 0,
-                                            format ["[АЭР] %1", _aptName],
-                                            0,
-                                            0.015,
-                                            "RobotoCondensed",
-                                            "right"
-                                        ];
-                                    };
+                        if (!_isAimingThisBoard) then {
+                            private _curCtrl = _disp displayCtrl 78590;
+                            if (!isNull _curCtrl) then { _curCtrl ctrlSetPosition [-1, -1, 0.030, 0.036]; _curCtrl ctrlCommit 0; };
+                            private _hovCtrl = _disp displayCtrl 78591;
+                            if (!isNull _hovCtrl) then { _hovCtrl ctrlSetPosition [-1, -1, 0, 0]; _hovCtrl ctrlCommit 0; };
+                        };
+
+                        // Throttled UI text & texture refresh
+                        private _interval = if (_isAimingThisBoard || { _dist <= 6 }) then { 0.033 } else { 0.10 };
+                        private _lastUpd = _disp getVariable ["AIRDEF_lastBoardUpd", 0];
+                        if (diag_tickTime - _lastUpd >= _interval) then {
+                            _disp setVariable ["AIRDEF_lastBoardUpd", diag_tickTime];
+
+                            private _tracks = missionNamespace getVariable ["AIRDEF_trackCache", []];
+                            private _radars = missionNamespace getVariable ["AIRDEF_activeRadars", []];
+
+                            // Update header
+                            private _ctrlTime = _disp displayCtrl 78503;
+                            if (!isNull _ctrlTime) then {
+                                private _hour = floor daytime;
+                                private _min  = floor ((daytime - _hour) * 60);
+                                private _sec  = floor ((((daytime - _hour) * 60) - _min) * 60);
+                                private _timeStr = format ["%1:%2:%3",
+                                    if (_hour < 10) then {"0" + str _hour} else {str _hour},
+                                    if (_min < 10) then {"0" + str _min} else {str _min},
+                                    if (_sec < 10) then {"0" + str _sec} else {str _sec}
+                                ];
+                                _ctrlTime ctrlSetText format ["СЕТЬ РЛС ПВО | TIME: %1 UTC | РЛС В СЕТИ: %2 | ТРЕКОВ: %3", _timeStr, count _radars, count _tracks];
+                            };
+
+                            // Update bottom status bar
+                            private _ctrlStatus = _disp displayCtrl 78511;
+                            if (!isNull _ctrlStatus) then {
+                                private _allTracks  = count _tracks;
+                                private _friendlies = { (_x select 8) == playerSide && !(_x select 9) } count _tracks;
+                                private _hostiles   = { (_x select 8) != playerSide && !(_x select 9) && ((_x select 8) != civilian) } count _tracks;
+                                private _missiles   = { (_x select 9) } count _tracks;
+                                private _dataLink   = { (_x select 10) } count _tracks;
+
+                                private _threatColor = if (_missiles > 0) then {"#FF2222"} else { if (_hostiles > 0) then {"#FFAA00"} else {"#00FF44"} };
+                                private _threatText  = if (_missiles > 0) then {"ВНИМАНИЕ: ЗАСЕЧЕН ПУСК РАКЕТЫ!"} else { if (_hostiles > 0) then {"ВОЗДУШНАЯ ТРЕВОГА"} else {"НОРМА"} };
+
+                                _ctrlStatus ctrlSetStructuredText parseText format [
+                                    "<t color='%1' font='RobotoCondensed'>СТАТУС: [%2] | РЛС В СЕТИ: %3 | ВСЕГО: %4 | СОЮЗНЫХ: %5 | ВРАЖЕСКИХ: %6 | DATALINK: %7 | РАКЕТ: %8</t>",
+                                    _threatColor, _threatText, count _radars, _allTracks, _friendlies, _hostiles, _dataLink, _missiles
+                                ];
+                            };
+
+                            // Update emission button state
+                            private _btnEm = _disp displayCtrl 78544;
+                            if (!isNull _btnEm && { !isNil "AIRDEF_selectedRadar" } && { !isNull AIRDEF_selectedRadar }) then {
+                                private _isOff = AIRDEF_selectedRadar getVariable ["AIRDEF_radarEmissionOff", false];
+                                if (_isOff) then {
+                                    _btnEm ctrlSetText "[!] ИЗЛУЧЕНИЕ: ВЫКЛ";
+                                    _btnEm ctrlSetTextColor [1, 0.25, 0.2, 1];
+                                } else {
+                                    _btnEm ctrlSetText "[!] ИЗЛУЧЕНИЕ: ВКЛ";
+                                    _btnEm ctrlSetTextColor [0.2, 1, 0.4, 1];
                                 };
                             };
-                        } forEach _airports;
+
+                            displayUpdate _disp;
+                        };
                     };
                 };
             };
         } forEach _boards;
+
+        missionNamespace setVariable ["AIRDEF_aimedBoard", _aimedResult];
+
+        // Keep radar target cache fresh when standing near any 3D board
+        if (_anyNear && { isNull (findDisplay 78500) } && { time - AIRDEF_radarBoardLastScan >= 0.5 }) then {
+            AIRDEF_radarBoardLastScan = time;
+            [] call AIRDEF_fnc_scanTargets;
+        };
     }];
 };

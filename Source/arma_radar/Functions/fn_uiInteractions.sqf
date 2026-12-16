@@ -8,9 +8,9 @@
 
 disableSerialization;
 
-params ["_actionType", "_param"];
+params ["_actionType", "_param", ["_targetDisplay", displayNull]];
 
-private _display = findDisplay 78500;
+private _display = if (!isNull _targetDisplay) then { _targetDisplay } else { findDisplay 78500 };
 if (isNull _display) exitWith {};
 
 switch (_actionType) do {
@@ -325,7 +325,7 @@ switch (_actionType) do {
                 
                 // If clicked again on the same radar station, toggle emission (ON/OFF)!
                 if (_wasAlreadySelected) then {
-                    ['TOGGLE', 'EMISSION'] call AIRDEF_fnc_uiInteractions;
+                    ['TOGGLE', 'EMISSION', _display] call AIRDEF_fnc_uiInteractions;
                 } else {
                     playSoundUI ["\A3\ui_f\data\sound\RscButton\soundClick.wss", 0.5, 1];
                     private _isOff = _rObj getVariable ["AIRDEF_radarEmissionOff", false];
@@ -598,7 +598,7 @@ switch (_actionType) do {
                 if ((missionNamespace getVariable ["AIRDEF_pendingOrder", ""]) == "RTB") exitWith {
                     AIRDEF_pendingOrder = "";
                     systemChat "[AIRDEF] Режим выбора базы RTB отменен.";
-                    ["MAP_CLICK_SELECT", [getPosASL AIRDEF_selectedUnit]] call AIRDEF_fnc_uiInteractions;
+                    ["MAP_CLICK_SELECT", [getPosASL AIRDEF_selectedUnit], _display] call AIRDEF_fnc_uiInteractions;
                 };
 
                 AIRDEF_pendingOrder = "RTB";

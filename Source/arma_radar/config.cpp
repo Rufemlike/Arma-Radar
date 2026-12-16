@@ -126,6 +126,7 @@ class CfgVehicles
 
 #include "UI\defines.hpp"
 #include "UI\radar_display.hpp"
+#include "UI\radar_board_display.hpp"
 #include "CfgFunctions.hpp"
 
 // CBA Extended Event Handlers for Settings Pre-Initialization
